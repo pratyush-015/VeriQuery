@@ -1,0 +1,10 @@
+**
+!requirements.txt
+!app/*.py
+!sample/*.pdf
+!scripts/download_models.py
+!scripts/models.sha256
+!frontend/index.html
+!frontend/src/**
+!frontend/public/**
+!frontend/package*.json

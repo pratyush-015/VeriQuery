@@ -1,92 +1,153 @@
-from fastapi import FastAPI, UploadFile, File
-import mimetypes
-from app.parsing import extract_text_from_pdf, extract_text_from_docx
-from app.embeddings import chunk_text, embed_text_chunks, rerank_chunks
-from app.llm import answer_with_llm
-from app.query_parsing import extract_entities
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-import numpy as np
-from sentence_transformers import SentenceTransformer
+import asyncio
+import base64
+from contextlib import asynccontextmanager, suppress
+from dataclasses import asdict
+from pathlib import Path
+from threading import Lock
 
-app = FastAPI(title="VeriQuery API")
+import pymupdf
+from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+from .db import Store
+from .rag import ROOT, DocumentError, Pipeline
 
-doc_chunks = []
-chunk_embeddings = []
+SAMPLE = ROOT / "sample/Travel & Expense Policy.pdf"
+SAMPLE_QUESTION = "What is the daily meal allowance?"
+MAX_BYTES = 10 * 1024**2
+# PyMuPDF isn't thread-safe. Bound CPU and memory use to one inference at a time.
+compute = Lock()
 
-model = SentenceTransformer('all-MiniLM-L6-v2')
 
-class QueryRequest(BaseModel):
-    question: str
+def cover(data):
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        p = doc[0]
+        scale = min(560 / max(p.rect.width, 1), 760 / max(p.rect.height, 1), 2)
+        image = p.get_pixmap(matrix=pymupdf.Matrix(scale, scale), annots=False)
+        return base64.b64encode(image.tobytes("jpeg")).decode()
+
+
+async def cleanup(store):
+    while True:
+        await asyncio.sleep(60)
+        store.expire()
+
+
+@asynccontextmanager
+async def lifespan(app):
+    pipeline = Pipeline()
+    data = SAMPLE.read_bytes()
+    index = pipeline.index(SAMPLE.name, data)
+    app.state.pipeline = pipeline
+    app.state.store = Store(index)
+    app.state.example = dict(
+        **index.metadata("sample"),
+        cover=cover(data),
+        result=pipeline.query(index, SAMPLE_QUESTION),
+    )
+    task = asyncio.create_task(cleanup(app.state.store))
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="VeriQuery", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def limits(request, call_next):
+    if request.method == "POST":
+        size = request.headers.get("content-length", "")
+        if not size.isdecimal():
+            return JSONResponse(
+                {"detail": "Content-Length is required."}, status_code=411
+            )
+        limit = MAX_BYTES + 65536 if request.url.path == "/upload" else 16384
+        if int(size) > limit:
+            return JSONResponse(
+                {"detail": "Request too large. Files must be at most 10 MB."},
+                status_code=413,
+            )
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if request.method == "POST":
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(DocumentError)
+async def invalid_document(request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=422)
+
+
+@app.get("/health")
+def health():
+    return {"ready": True, "embedding_dimension": 384, "top_k": 3}
+
+
+@app.get("/sample")
+def sample():
+    return app.state.example
+
+
+@app.get("/sample.pdf")
+def sample_pdf():
+    return FileResponse(SAMPLE, media_type="application/pdf")
+
 
 @app.post("/upload")
-async def upload_document(file: UploadFile = File(...)):
-    content = await file.read()
-    mime_type, _ = mimetypes.guess_type(file.filename)
-    
-    if mime_type == 'application/pdf':
-        text = extract_text_from_pdf(content)
-    elif mime_type in ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/msword']:
-        text = extract_text_from_docx(content)
-    else:
-        return {"error": "Unsupported file type. Please upload a PDF or Word document."}
+def upload_document(file: UploadFile):
+    name = Path((file.filename or "").replace("\\", "/")).name[-200:]
+    data = file.file.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise HTTPException(413, "Please choose a file up to 10 MB.")
+    with compute:
+        index = app.state.pipeline.index(name, data)
+        try:
+            image = cover(data) if index.pages else None
+        except (RuntimeError, ValueError, OverflowError, OSError):
+            image = None  # A rendering failure should not discard readable text.
+    key = app.state.store.put(index)
+    return dict(**index.metadata(key), cover=image, excerpt=index.passages[0].text)
 
-    # Use semantic chunking for better splits
-    chunks = chunk_text(text)
-    embeddings = embed_text_chunks(chunks)
 
-    global doc_chunks, chunk_embeddings
-    doc_chunks += chunks
-    chunk_embeddings += [e.tolist() for e in embeddings]
+class DocumentRequest(BaseModel):
+    document_id: str = Field(min_length=1, max_length=60)
 
-    return {
-        "filename": file.filename,
-        "text_excerpt": text[:500],
-        "num_chunks": len(chunks),
-    }
+    def lookup(self):
+        index = app.state.store.get(self.document_id)
+        if index is None:
+            raise HTTPException(
+                404, "This document has expired. Please upload it again."
+            )
+        return index
+
+
+class QueryRequest(DocumentRequest):
+    question: str = Field(min_length=1, max_length=500)
 
 
 @app.post("/query")
-async def query_document(req: QueryRequest):
-    question = req.question
-    query_embedding = model.encode([question])[0]
+def query_document(req: QueryRequest):
+    with compute:
+        return app.state.pipeline.query(req.lookup(), req.question.strip())
 
-    # Rerank chunks based on semantic similarity
-    top_chunks, top_idxs = rerank_chunks(query_embedding, chunk_embeddings, doc_chunks, top_k=3)
-    context = "\n".join(top_chunks)
 
-    entities = extract_entities(question)
+@app.post("/document")
+def read_document(req: DocumentRequest):
+    return [asdict(p) for p in req.lookup().passages]
 
-    # Call LLM to get answer
-    result = answer_with_llm(question, context)
 
-    decision = result.get("decision", "unknown")
-    amount = result.get("amount", None)
-    answer = result.get("answer", "")
-    clause_mapping = result.get("clause_mapping", {})
+@app.post("/remove", status_code=204)
+def remove_document(req: DocumentRequest):
+    app.state.store.remove(req.document_id)
 
-    justification = []
-    for comp, idx in clause_mapping.items():
-        idx_int = idx if isinstance(idx, int) else int(idx)
-        justification.append({
-            "decision_component": comp,
-            "clause": idx_int,
-            "text": top_chunks[idx_int] if idx_int < len(top_chunks) else ""
-        })
 
-    return {
-        "question": question,
-        "decision": decision,
-        "amount": amount,
-        "answer": answer,
-        "justification": justification,
-        "source_clauses": top_chunks,
-    }
+dist = ROOT / "frontend/dist"
+if dist.is_dir():
+    app.mount("/", StaticFiles(directory=dist, html=True), name="ui")
