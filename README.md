@@ -11,11 +11,6 @@ models:
 ---
 
 # VeriQuery
-<<<<<<< HEAD
-A system that uses Large Language Models (LLMs) to process natural language queries and retrieve relevant information from large unstructured documents such as policy documents, contracts, and emails.
-Learnt about RAG, LLMs, chunking and embeddings here.
-=======
->>>>>>> 89d7f83 (functional and deployable)
 
 Ask a factual question about an English PDF or Word document. VeriQuery returns an answer copied directly from an indexed passage, highlights its source and shows up to three passages ranked by meaning. If no answer passes the filters, the passages remain available for review.
 
